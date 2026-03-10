@@ -1,0 +1,125 @@
+from ib_insync import *
+import pandas as pd
+import pytz
+from datetime import datetime, timedelta
+import time
+
+# === CONFIGURACIÓN GENERAL ===
+SYMBOL = 'AAPL'
+EXCHANGE = 'SMART'
+CURRENCY = 'USD'
+RISK_PER_TRADE = 200
+TP_PERCENT = 0.07
+WAIT_TIME_HOURS = 3
+VOLUME_SMA_PERIOD = 12
+EMA_DAILY_PERIOD = 8
+TIMEFRAME = '15 mins'
+
+# === CONEXIÓN ===
+ib = IB()
+ib.connect('127.0.0.1', 7497, clientId=7)  # asegurate de que TWS esté abierto
+
+# === CONTRATO ===
+contract = Stock(SYMBOL, EXCHANGE, CURRENCY)
+
+# === ESTADO GLOBAL ===
+last_trade_time = None
+
+def get_data():
+    bars = ib.reqHistoricalData(
+        contract,
+        endDateTime='',
+        durationStr='2 D',
+        barSizeSetting=TIMEFRAME,
+        whatToShow='TRADES',
+        useRTH=True,
+        formatDate=1
+    )
+    df = util.df(bars)
+    df['date'] = df['date'].dt.tz_localize('US/Eastern')
+    return df
+
+def get_daily_ema():
+    daily_bars = ib.reqHistoricalData(
+        contract,
+        endDateTime='',
+        durationStr='30 D',
+        barSizeSetting='1 day',
+        whatToShow='TRADES',
+        useRTH=True,
+        formatDate=1
+    )
+    df = util.df(daily_bars)
+    df['ema_daily'] = df['close'].ewm(span=EMA_DAILY_PERIOD, adjust=False).mean()
+    return df.iloc[-1]['ema_daily']
+
+def calculate_lot_size(entry_price, stop_loss_pct):
+    tick_size = ib.reqMktData(contract, '', False, False)
+    time.sleep(1)
+    tick_value = 0.01  # Aproximación para acciones, revisar si tu cuenta tiene tick_value exacto
+    point_loss = entry_price * stop_loss_pct
+    size = RISK_PER_TRADE / point_loss
+    return round(size, 2)
+
+def place_order(entry_price):
+    stop_loss_pct = 0.02
+    stop_loss_price = entry_price * (1 - stop_loss_pct)
+    take_profit_price = entry_price * (1 + TP_PERCENT)
+    quantity = calculate_lot_size(entry_price, stop_loss_pct)
+
+    order = MarketOrder('BUY', quantity)
+    trade = ib.placeOrder(contract, order)
+    print(f"✅ Orden enviada: {quantity} AAPL @ {entry_price}")
+    return trade
+
+def check_trailing(entry_price, current_price):
+    change_pct = (current_price - entry_price) / entry_price
+    if change_pct >= 0.07:
+        return entry_price * 1.05
+    elif change_pct >= 0.06:
+        return entry_price * 1.04
+    elif change_pct >= 0.05:
+        return entry_price * 1.03
+    elif change_pct >= 0.04:
+        return entry_price * 1.02
+    elif change_pct >= 0.03:
+        return entry_price * 1.01
+    elif change_pct >= 0.02:
+        return entry_price
+    elif change_pct >= 0.01:
+        return entry_price * 0.99
+    elif change_pct >= 0.005:
+        return entry_price * 0.985
+    else:
+        return None
+
+# === LOOP PRINCIPAL ===
+while True:
+    now = datetime.now(pytz.timezone('US/Eastern'))
+
+    if now.hour >= 9 and now.hour <= 16:
+        df = get_data()
+        last_candle = df.iloc[-1]
+        prev_candle = df.iloc[-2]
+        ema_daily = get_daily_ema()
+
+        relative_volume = prev_candle.volume / df['volume'].rolling(VOLUME_SMA_PERIOD).mean().iloc[-2]
+        is_hammer = (abs(prev_candle.open - prev_candle.close) < (prev_candle.high - prev_candle.low) * 0.3) and (prev_candle.low < prev_candle.open)
+        is_doji = abs(prev_candle.open - prev_candle.close) < (prev_candle.high - prev_candle.low) * 0.1
+        is_engulfing = (prev_candle.open < prev_candle.close and
+                        prev_candle.open < df.iloc[-3].close and
+                        prev_candle.close > df.iloc[-3].open)
+
+        if (
+            relative_volume > 2 and
+            last_candle.close > ema_daily and
+            (is_doji or is_hammer or is_engulfing)
+        ):
+            if last_trade_time is None or (now - last_trade_time) > timedelta(hours=WAIT_TIME_HOURS):
+                entry_price = last_candle.close
+                place_order(entry_price)
+                last_trade_time = now
+            else:
+                print("⏳ Esperando 3 horas desde la última operación...")
+
+    time.sleep(60)  # Esperar 1 minuto antes de revisar de nuevo
